@@ -1,5 +1,5 @@
 ---
-description: Set up a new LLM-maintained knowledge wiki (Karpathy pattern, Open Knowledge Format) for a given topic — research, proposal, then build with skills
+description: Set up a new LLM-maintained knowledge wiki (Karpathy pattern, Open Knowledge Format) for a given topic — research, proposal, then build with commit, capture, ingest and lint skills
 argument-hint: <topic of the wiki, e.g. "Sourdough baking from books and YouTube videos">
 disable-model-invocation: true
 ---
@@ -32,7 +32,9 @@ Lessons from practice:
 - **Every statement carries a citation** at the finest practical locator (page, timestamp,
   section). Summaries that lose their citations turn errors into "facts".
 - **Contradictions are shown, not resolved:** both positions with citations, plus a tag.
-- A fixed schema plus a **deterministic validator** beats LLM-only lint.
+- A fixed schema plus a **deterministic validator** beats LLM-only lint. Lint runs regularly:
+  mechanical checks flag candidates, the LLM reviews them against the sources, and the human
+  decides which fixes to apply.
 - Index files work up to roughly 150–200 pages. Add hybrid search (BM25/vector) only once the
   wiki grows past that, and propose it then.
 - New pages are `draft`. The LLM never fakes a verification.
@@ -155,7 +157,9 @@ tool for genuine either/or decisions, with your recommendation first. Cover:
    - `capture` (per source type),
    - `ingest`,
    - `commit`, with the full type list including the domain-specific types you add,
-   - optionally `lint` or a query skill, if the workflows justify them beyond `CLAUDE.md`.
+   - `lint`, plus the mechanical lint script `tools/lint/lint.py`; name which checks apply to
+     the chosen source types and how a source id maps to its transcript file,
+   - optionally a query skill, if the workflows justify it beyond `CLAUDE.md`.
 6. **Tools to install**, with exact commands, project-local where possible.
 7. **Git:** if this is not a git repo yet, propose `git init`. It runs only after approval.
 8. **Open questions:** at most four, only those whose answer changes the build.
@@ -187,6 +191,8 @@ reviewable on its own:
 2. **Commit skill** (`docs: add commit skill defining the message convention`).
 3. **Capture and ingest skills** (`docs: add capture and ingest skills for <sources>`), plus
    their references in `CLAUDE.md` and the README.
+4. **Lint skill and lint script** (`docs: add lint skill for wiki health checks`), plus their
+   references in `CLAUDE.md` and the README.
 
 Run the validator before every commit, and stage files explicitly by path.
 
@@ -216,11 +222,10 @@ Write it in the wiki language. Contents:
   - ingest → skill,
   - query: find pages via indexes and `scan.py`, cite, label general knowledge, offer to file
     valuable answers as new pages,
-  - lint: validator plus checks for claims without footnotes, footnotes without matching
-    sources, orphan pages, mentioned-but-missing concepts, duplicates, unmarked contradictions,
-    and missing index entries — report findings, do not rewrite large parts unasked,
+  - lint → skill (report first, fix only what I approve; run it regularly and after larger
+    ingests),
   - "decided later" items.
-- Tool commands: validate, scan, and the capture tools.
+- Tool commands: validate, scan, lint, and the capture tools.
 
 ### `commit` skill (`.claude/skills/commit/SKILL.md`)
 
@@ -327,6 +332,110 @@ source page. Required content:
   - suggested additions from general knowledge, listed in the report only, never written into
     the wiki.
 
+### Lint script (`tools/lint/lint.py`)
+
+The OKF validator checks only the format. This script checks the wiki's own conventions, as far
+as a program can decide or at least flag them. Write it in Python (PyYAML only).
+
+- **Usage:** `lint.py BUNDLE_ROOT [--raw RAW_DIR] [--only CHECK,...] [--json]`.
+- **Exit status:** 0 = no findings, 1 = findings, 2 = setup problem.
+- **Findings are candidates for review, not verdicts.** The docstring says so, and lists every
+  check.
+- **Configuration at the top of the script:** the source-id pattern and its mapping to transcript
+  files (as decided in Phase 2), the maximum quote length (one sentence / ~25 words), the minimum
+  words for a line to count as a statement, the sections exempt from citation (e.g. *Related*),
+  and the numbers the wiki language usually spells out (e.g. 0–12).
+
+Checks (drop those that make no sense for the chosen source types, and say so in the proposal):
+
+| Check | Flags |
+|---|---|
+| `footnotes` | footnotes used but undefined, defined but unused, `sources` entries never cited, footnote text ≠ `sources` title |
+| `uncited` | body lines that make a statement without a footnote (outside exempt sections) |
+| `numbers` | numbers in a cited line that do not occur in the cited transcript (ignoring locator references and spelled-out numbers): candidates for a wrong figure or a wrong locator |
+| `quotes` | quotes longer than one sentence or the configured word limit |
+| `orphans` | concepts that no other concept links to |
+| `index` | concepts missing from their folder's `index.md`; index descriptions that differ from the frontmatter |
+| `naming` | file names against the convention; `[[wikilinks]]` |
+| `verified` | `verified` entries by `claude-code` (forbidden: the LLM never verifies its own work) |
+| `coverage` | captured locators (transcripts) that no concept cites: not yet ingested, or left out on purpose |
+| `status` | number of concepts still `draft` |
+
+Test it on a small fixture in the scratchpad, with one deliberate violation per check, before
+committing.
+
+### `lint` skill
+
+Write it in English. It is the periodic health check from Karpathy's pattern. Its core question
+is: **does every statement say what the cited source says?** Required content:
+
+- **Arguments:** `[scope]`, optional. A bundle folder or a source key; it limits the content
+  review to those pages, or to the pages citing that source. The mechanical checks always cover
+  the whole bundle, since they are cheap. Without a scope, review everything. Beyond ~40 concepts,
+  review the pages changed since the last lint (found via `log.md` and `git log`) plus a sample,
+  and say so.
+- **Report first, change later.** Nothing in the bundle changes before I have chosen the fixes.
+- **When in doubt, check the original.** Transcripts are tool output and can be wrong: misread
+  digits, merged columns, flattened tables, auto-subtitle errors. Before judging an inconsistent
+  figure, an unsupported statement, or a contradiction, open the original:
+  - the photo or PDF page; for small print, crop to the scratchpad (`sips -c <h> <w> --cropOffset <y> <x> <file> --out <crop>` on macOS) and never edit the original;
+  - the saved web snapshot or the live URL;
+  - for videos, the transcript is the closest available form, so mark such findings accordingly.
+
+  If the original is missing (raw material is local only and may be deleted), say so and mark the
+  finding *checked against the transcript only*. Report transcript errors separately and never
+  edit the transcript. Reading originals is input; in the report, describe their content in your
+  own words, quoting at most one sentence.
+- **Procedure:**
+  1. Run the validator.
+  2. Run `tools/lint/lint.py`. If it is missing or fails, stop and give the fix.
+  3. Review every mechanical finding, and sort it into confirmed or dismissed with a reason:
+     - `numbers`: wrong figure, wrong locator, spelled-out or differently noted, or a transcript
+       error;
+     - `uncited`: a claim from the source or just a transition/cross-reference;
+     - `coverage`: compare with the source page; left out on purpose, or not yet ingested;
+     - `quotes`: over-long verbatim quotes are always confirmed (copyright).
+  4. Review the content. Get oriented via indexes and `scan.py`, then read the pages in scope:
+     - **claims beyond the sources:** spot-check at least three statements per page against the
+       cited transcript, preferring figures, author positions, and examples; also look for
+       unlabeled general knowledge and positions under the wrong author;
+     - **duplicates** and overlaps, also under synonyms or the English term;
+     - **unmarked contradictions:** check the originals first, since the contradiction may be a
+       transcript error;
+     - **missing pages:** only if a transcript actually explains the term, otherwise list it as a
+       candidate;
+     - **missing or one-way links**;
+     - **template deviations**, empty sections, outdated `description`s, pages too long;
+     - **source pages and log:** up to date.
+  5. **Suggest what comes next**, as Karpathy's lint points forward:
+     - questions a user of this wiki would ask that it cannot answer yet;
+     - sources or chapters to capture next;
+     - syntheses worth filing as pages (e.g. comparing two sources on a shared topic).
+  6. **Report** in the wiki language, grouped and numbered:
+     - errors (content wrong or a rule broken);
+     - gaps and structure;
+     - suggestions;
+     - dismissed (one line each, with the reason);
+     - transcript errors.
+
+     Each finding has `file:line`, the problem, and the proposed fix.
+  7. **Ask which fixes to apply** (AskUserQuestion, multiSelect, by group or by finding).
+     Suggestions are not fixes: offer them separately (`/ingest`, new page).
+  8. **Apply the approved fixes** per `CLAUDE.md`:
+     - update `generated.at` only for changes in substance;
+     - never change `status` or `verified`;
+     - stop and ask before substantively changing human-written or human-verified content;
+     - back every corrected statement with a citation, based on the original where it exists.
+  9. **Log, validate, commit:**
+     - add a `* **Lint**: …` entry in `log.md` (fixed / still open);
+     - rerun the validator and `lint.py`; fixed findings must be gone;
+     - commit via the `commit` skill, split into `lint` (formal) and `fix` (content, with a
+       `Sources:` trailer);
+     - with no approved fixes, change nothing and do not commit.
+- **Rules:** never change transcripts or originals; no large rewrites, merges, or new pages
+  without approval of that specific finding; never write longer source passages anywhere; never
+  push.
+
 ### `README.md`
 
 Write it in my language, for a reader without context. Contents:
@@ -338,10 +447,10 @@ Write it in my language, for a reader without context. Contents:
 - a source table with status;
 - the directory tree;
 - an example page;
-- a workflow table (you do / Claude does / command), plus the note that `/ingest …` is usually
-  enough;
+- a workflow table (you do / Claude does / command), including `/lint` as the regular health
+  check, plus the note that `/ingest …` is usually enough day to day;
 - Obsidian usage;
-- setup: requirements, `.venv`, `pip install -r requirements.txt`, validate/scan commands;
+- setup: requirements, `.venv`, `pip install -r requirements.txt`, validate/scan/lint commands;
 - a note that copyrighted raw material is not in the repo;
 - the commit convention in one paragraph;
 - "planned";
@@ -351,7 +460,8 @@ Keep it free of anything still undecided.
 
 ## Phase 4 — verify and report
 
-- **Checks:** run the validator on every bundle (0 errors, 0 warnings). Dry-run each capture tool
+- **Checks:** run the validator on every bundle (0 errors, 0 warnings) and `tools/lint/lint.py`
+  (on the fresh bundle, at most the `status` count). Dry-run each capture tool
   once if sample material exists; otherwise say that the tool is untested. Confirm that
   `git check-ignore` ignores a sample raw file and keeps `raw/README.md`.
 - **Report:**
